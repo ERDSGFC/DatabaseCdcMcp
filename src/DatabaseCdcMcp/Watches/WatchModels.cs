@@ -1,8 +1,10 @@
 using System.ComponentModel;
+using System.Text.Json.Serialization;
 using DatabaseCdcMcp.Domain;
 
 namespace DatabaseCdcMcp.Watches;
 
+// MCP outputSchema marks nullable response properties as required, so keep them on the wire as null.
 public sealed record MySqlWatchRequest(
     string Database,
     IReadOnlySet<string> Tables,
@@ -37,11 +39,14 @@ public sealed record WatchStatusResponse(
     DateTimeOffset StartedAt,
     [property: Description("UTC timestamp when the watch is scheduled to expire.")]
     DateTimeOffset ExpiresAt,
-    [property: Description("UTC timestamp when the watch finished; null while it is starting or running.")]
+    [property: Description("UTC timestamp when the watch finished; null while it is starting or running."),
+        JsonIgnore(Condition = JsonIgnoreCondition.Never)]
     DateTimeOffset? FinishedAt,
-    [property: Description("Machine-readable completion reason, such as duration_elapsed, max_transactions_reached, transaction_change_limit_reached, watch_change_limit_reached, stopped_by_user, stream_ended, server_shutdown, or listener_error; null while active.")]
+    [property: Description("Machine-readable completion reason, such as duration_elapsed, max_transactions_reached, transaction_change_limit_reached, watch_change_limit_reached, stopped_by_user, stream_ended, server_shutdown, or listener_error; null while active."),
+        JsonIgnore(Condition = JsonIgnoreCondition.Never)]
     string? FinishReason,
-    [property: Description("Listener error message when state is faulted; otherwise null.")]
+    [property: Description("Listener error message when state is faulted; otherwise null."),
+        JsonIgnore(Condition = JsonIgnoreCondition.Never)]
     string? Error);
 
 [Description("All MySQL watch sessions currently retained in memory, including active and finished sessions.")]

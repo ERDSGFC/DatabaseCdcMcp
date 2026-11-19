@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Text.Json.Serialization;
 using DatabaseCdcMcp.Configuration;
 using MySqlConnector;
 
@@ -307,6 +308,7 @@ public sealed class MySqlQueryService(MySqlCdcSettings settings)
     private static string QuoteIdentifier(string identifier) => $"`{identifier.Replace("`", "``", StringComparison.Ordinal)}`";
 }
 
+// MCP outputSchema marks nullable response properties as required, so keep them on the wire as null.
 [Description("Metadata for one column in a MySQL table, in table ordinal order.")]
 public sealed record MySqlColumnSchema(
     [property: Description("One-based position of the column in the table.")]
@@ -321,7 +323,8 @@ public sealed record MySqlColumnSchema(
     string IsNullable,
     [property: Description("MySQL index marker, such as PRI, UNI, MUL, or an empty string.")]
     string Key,
-    [property: Description("Column default value reported by MySQL, or null when COLUMN_DEFAULT is null.")]
+    [property: Description("Column default value reported by MySQL, or null when COLUMN_DEFAULT is null."),
+        JsonIgnore(Condition = JsonIgnoreCondition.Never)]
     object? DefaultValue,
     [property: Description("Additional MySQL column attributes, such as auto_increment or generated-column metadata.")]
     string Extra,
@@ -343,7 +346,8 @@ public sealed record MySqlTableSummary(
     string Name,
     [property: Description("MySQL table type, typically BASE TABLE or VIEW.")]
     string TableType,
-    [property: Description("Storage engine name; null when MySQL does not report an engine, such as for a view.")]
+    [property: Description("Storage engine name; null when MySQL does not report an engine, such as for a view."),
+        JsonIgnore(Condition = JsonIgnoreCondition.Never)]
     string? Engine,
     [property: Description("Table comment stored in MySQL; an empty string means no comment.")]
     string Comment);
@@ -352,9 +356,11 @@ public sealed record MySqlTableSummary(
 public sealed record MySqlTablesResponse(
     [property: Description("Exact database name queried.")]
     string Database,
-    [property: Description("Literal table-name prefix applied to this query, or null when no prefix filter was used.")]
+    [property: Description("Literal table-name prefix applied to this query, or null when no prefix filter was used."),
+        JsonIgnore(Condition = JsonIgnoreCondition.Never)]
     string? TableNamePrefix,
-    [property: Description("MySQL LIKE pattern applied to this query, or null when no pattern filter was used.")]
+    [property: Description("MySQL LIKE pattern applied to this query, or null when no pattern filter was used."),
+        JsonIgnore(Condition = JsonIgnoreCondition.Never)]
     string? TableNameLike,
     [property: Description("Tables and views in this page.")]
     IReadOnlyList<MySqlTableSummary> Tables,
