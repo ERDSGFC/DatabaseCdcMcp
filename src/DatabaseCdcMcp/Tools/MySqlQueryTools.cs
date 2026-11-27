@@ -74,6 +74,25 @@ public static class MySqlQueryTools
         return InvokeAsync(() => queryService.GetTableDataAsync(database, table, limit, offset, cancellationToken));
     }
 
+    [McpServerTool(
+        Name = "execute_mysql_query",
+        Title = "Execute read-only MySQL query",
+        ReadOnly = true,
+        Destructive = false,
+        Idempotent = false,
+        OpenWorld = true,
+        UseStructuredContent = true)]
+    [Description("Executes one read-only MySQL query and returns up to a limited number of rows. Supports SELECT, WITH ... SELECT, SHOW, DESCRIBE, DESC, and EXPLAIN. Multiple statements, data-modifying clauses, locking clauses, executable comments, and sensitive file or advisory-lock functions are rejected. The configured MySQL user's database permissions still apply. This tool does not modify table data.")]
+    public static Task<MySqlQueryResponse> ExecuteMysqlQuery(
+        MySqlQueryService queryService,
+        [Description("One read-only MySQL statement. A single trailing semicolon is allowed.")] string query,
+        [Description("Maximum rows in this result. Must be between 1 and 1000; defaults to 100.")] int limit = 100,
+        [Description("Maximum execution time in seconds. Must be between 1 and 30; defaults to 30.")] int timeoutSeconds = 30,
+        CancellationToken cancellationToken = default)
+    {
+        return InvokeAsync(() => queryService.ExecuteQueryAsync(query, limit, timeoutSeconds, cancellationToken));
+    }
+
     private static async Task<T> InvokeAsync<T>(Func<Task<T>> action)
     {
         try

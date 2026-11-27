@@ -1,4 +1,7 @@
 using System.ComponentModel;
+using System.Data;
+using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 using DatabaseCdcMcp.Configuration;
 using MySqlConnector;
 
@@ -12,6 +15,36 @@ public sealed class MySqlQueryService(MySqlCdcSettings settings)
     private const int MaxRowsPerPage = 1_000;
     private const int MaxIdentifierLength = 64;
     private const int MaxLikePatternLength = 256;
+    private const int MaxQueryLength = 100_000;
+    private const int MaxQueryTimeoutSeconds = 30;
+
+    private static readonly HashSet<string> AllowedQueryStartKeywords = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "SELECT",
+        "WITH",
+        "SHOW",
+        "DESCRIBE",
+        "DESC",
+        "EXPLAIN"
+    };
+
+    private static readonly Regex LeadingKeywordPattern = new(
+        @"^\s*(?<keyword>[A-Za-z]+)\b",
+        RegexOptions.CultureInvariant);
+
+    private static readonly Regex ForbiddenKeywordPattern = new(
+        @"\b(?:insert|update|delete|replace|merge|alter|create|drop|truncate|rename|grant|revoke|" +
+        @"call|do|set|use|load|handler|lock|unlock|analyze|optimize|repair|flush|reset|kill|" +
+        @"shutdown|install|uninstall|prepare|execute|deallocate|commit|rollback|savepoint|into)\b",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    private static readonly Regex ForbiddenFunctionPattern = new(
+        @"\b(?:load_file|get_lock|release_lock|release_all_locks|sleep|benchmark)\s*\(",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    private static readonly Regex ForbiddenShareLockPattern = new(
+        @"\bfor\s+share\b",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
     /// <summary>
     /// Returns a page of tables and views in a database, optionally filtered by a literal name prefix.
@@ -172,42 +205,78 @@ public sealed class MySqlQueryService(MySqlCdcSettings settings)
         command.Parameters.Add("@limit", MySqlDbType.Int32).Value = limit + 1;
         command.Parameters.Add("@offset", MySqlDbType.Int64).Value = offset;
 
-        var columns = new List<string>();
-        var rows = new List<IReadOnlyDictionary<string, object?>>(limit);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
 
-        for (var columnIndex = 0; columnIndex < reader.FieldCount; columnIndex++)
-        {
-            columns.Add(reader.GetName(columnIndex));
-        }
-
-        var hasMore = false;
-        while (await reader.ReadAsync(cancellationToken))
-        {
-            if (rows.Count == limit)
-            {
-                hasMore = true;
-                break;
-            }
-
-            var row = new Dictionary<string, object?>(reader.FieldCount, StringComparer.OrdinalIgnoreCase);
-            for (var columnIndex = 0; columnIndex < reader.FieldCount; columnIndex++)
-            {
-                row[columns[columnIndex]] = reader.IsDBNull(columnIndex) ? null : reader.GetValue(columnIndex);
-            }
-
-            rows.Add(row);
-        }
+        var result = await ReadRowsAsync(reader, limit, cancellationToken);
 
         return new MySqlTableDataResponse(
             normalizedDatabase,
             normalizedTable,
-            columns,
-            rows,
+            result.Columns,
+            result.Rows,
             offset,
             limit,
-            checked(offset + rows.Count),
-            hasMore);
+            checked(offset + result.Rows.Count),
+            result.HasMore);
+    }
+
+    /// <summary>
+    /// Executes one validated read-only SQL statement inside a read-only transaction.
+    /// SELECT and WITH queries are wrapped with an outer row limit; other supported
+    /// statement types stop reading once the limit is reached.
+    /// </summary>
+    public async Task<MySqlQueryResponse> ExecuteQueryAsync(
+        string query,
+        int limit = 100,
+        int timeoutSeconds = 30,
+        CancellationToken cancellationToken = default)
+    {
+        var validatedQuery = ValidateReadOnlyQueryBeforeConnection(query);
+        ValidatePagination(limit, 0);
+        ValidateQueryTimeout(timeoutSeconds);
+
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(
+            IsolationLevel.ReadCommitted,
+            isReadOnly: true,
+            cancellationToken);
+
+        var noBackslashEscapes = await UsesNoBackslashEscapesAsync(connection, transaction, cancellationToken);
+        validatedQuery = ValidateReadOnlyQuery(validatedQuery.Query, !noBackslashEscapes);
+
+        await using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandTimeout = timeoutSeconds;
+
+        if (validatedQuery.UseDerivedTableLimit)
+        {
+            command.CommandText = $"""
+                SELECT *
+                FROM (
+                {validatedQuery.Query}
+                ) AS `cdc_query`
+                LIMIT @cdc_query_limit
+                """;
+            command.Parameters.Add("@cdc_query_limit", MySqlDbType.Int32).Value = limit + 1;
+        }
+        else
+        {
+            command.CommandText = validatedQuery.Query;
+        }
+
+        MySqlQueryResponse response;
+        await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
+        {
+            var result = await ReadRowsAsync(
+                reader,
+                limit,
+                cancellationToken,
+                requireUniqueColumnNames: true);
+            response = new MySqlQueryResponse(result.Columns, result.Rows, limit, result.HasMore);
+        }
+
+        await transaction.RollbackAsync(CancellationToken.None);
+        return response;
     }
 
     private async Task<MySqlConnection> OpenConnectionAsync(CancellationToken cancellationToken)
@@ -304,9 +373,301 @@ public sealed class MySqlQueryService(MySqlCdcSettings settings)
         }
     }
 
+    private static void ValidateQueryTimeout(int timeoutSeconds)
+    {
+        if (timeoutSeconds is < 1 or > MaxQueryTimeoutSeconds)
+        {
+            throw new MySqlQueryException($"timeoutSeconds must be between 1 and {MaxQueryTimeoutSeconds}.");
+        }
+    }
+
+    private static async Task<bool> UsesNoBackslashEscapesAsync(
+        MySqlConnection connection,
+        MySqlTransaction transaction,
+        CancellationToken cancellationToken)
+    {
+        await using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = "SELECT @@SESSION.sql_mode";
+        var sqlMode = await command.ExecuteScalarAsync(cancellationToken) as string;
+
+        return sqlMode?.Split(',').Any(value =>
+            string.Equals(value.Trim(), "NO_BACKSLASH_ESCAPES", StringComparison.OrdinalIgnoreCase)) == true;
+    }
+
+    private static ValidatedReadOnlyQuery ValidateReadOnlyQueryBeforeConnection(string query)
+    {
+        try
+        {
+            return ValidateReadOnlyQuery(query, backslashEscapes: true);
+        }
+        catch (MySqlQueryException defaultModeException)
+        {
+            try
+            {
+                // SQL mode can change how a backslash before a quote is interpreted.
+                // A valid query for either interpretation is checked again against the
+                // actual session mode after the connection is opened.
+                return ValidateReadOnlyQuery(query, backslashEscapes: false);
+            }
+            catch (MySqlQueryException)
+            {
+                throw defaultModeException;
+            }
+        }
+    }
+
+    private static ValidatedReadOnlyQuery ValidateReadOnlyQuery(string query, bool backslashEscapes)
+    {
+        if (string.IsNullOrWhiteSpace(query))
+        {
+            throw new MySqlQueryException("query is required.");
+        }
+
+        if (query.Length > MaxQueryLength || query.Contains('\0'))
+        {
+            throw new MySqlQueryException(
+                $"query must be no longer than {MaxQueryLength} characters and cannot contain a null character.");
+        }
+
+        var normalizedQuery = query.Trim();
+        if (normalizedQuery.EndsWith(';'))
+        {
+            normalizedQuery = normalizedQuery[..^1].TrimEnd();
+        }
+
+        if (normalizedQuery.Length == 0)
+        {
+            throw new MySqlQueryException("query is required.");
+        }
+
+        var sanitizedQuery = SanitizeQuery(normalizedQuery, backslashEscapes);
+        var keywordMatch = LeadingKeywordPattern.Match(sanitizedQuery);
+        if (!keywordMatch.Success || !AllowedQueryStartKeywords.Contains(keywordMatch.Groups["keyword"].Value))
+        {
+            throw new MySqlQueryException(
+                "Only read-only MySQL queries are allowed. query must start with SELECT, WITH, SHOW, DESCRIBE, DESC, or EXPLAIN.");
+        }
+
+        var forbiddenKeyword = ForbiddenKeywordPattern.Match(sanitizedQuery);
+        if (forbiddenKeyword.Success)
+        {
+            throw new MySqlQueryException(
+                $"query contains the disallowed keyword '{forbiddenKeyword.Value.ToUpperInvariant()}'.");
+        }
+
+        var forbiddenFunction = ForbiddenFunctionPattern.Match(sanitizedQuery);
+        if (forbiddenFunction.Success)
+        {
+            throw new MySqlQueryException(
+                $"query uses the disallowed function '{forbiddenFunction.Value.TrimEnd('(').Trim().ToUpperInvariant()}'.");
+        }
+
+        if (ForbiddenShareLockPattern.IsMatch(sanitizedQuery))
+        {
+            throw new MySqlQueryException("query locking clauses are not allowed.");
+        }
+
+        var keyword = keywordMatch.Groups["keyword"].Value;
+        return new ValidatedReadOnlyQuery(
+            normalizedQuery,
+            string.Equals(keyword, "SELECT", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(keyword, "WITH", StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static string SanitizeQuery(string query, bool backslashEscapes)
+    {
+        var sanitized = query.ToCharArray();
+        var index = 0;
+        while (index < query.Length)
+        {
+            var current = query[index];
+            if (current is '\'' or '"' or '`')
+            {
+                index = SanitizeQuotedValue(query, sanitized, index, current, backslashEscapes);
+                continue;
+            }
+
+            if (current == '#')
+            {
+                index = SanitizeLineComment(query, sanitized, index);
+                continue;
+            }
+
+            if (current == '-' &&
+                index + 1 < query.Length &&
+                query[index + 1] == '-' &&
+                (index + 2 == query.Length ||
+                 IsMySqlCommentWhitespace(query[index + 2])))
+            {
+                index = SanitizeLineComment(query, sanitized, index);
+                continue;
+            }
+
+            if (current == '/' && index + 1 < query.Length && query[index + 1] == '*')
+            {
+                var executableComment =
+                    (index + 2 < query.Length && query[index + 2] == '!') ||
+                    (index + 3 < query.Length &&
+                     query[index + 2] is 'M' or 'm' &&
+                     query[index + 3] == '!');
+                if (executableComment)
+                {
+                    throw new MySqlQueryException("MySQL executable comments are not allowed in query.");
+                }
+
+                index = SanitizeBlockComment(query, sanitized, index);
+                continue;
+            }
+
+            if (current == ';')
+            {
+                throw new MySqlQueryException("query must contain exactly one read-only SQL statement.");
+            }
+
+            index++;
+        }
+
+        return new string(sanitized);
+    }
+
+    private static bool IsMySqlCommentWhitespace(char value) =>
+        value is ' ' or '\t' or '\r' or '\n' or '\f' or '\v';
+
+    private static int SanitizeQuotedValue(
+        string query,
+        char[] sanitized,
+        int startIndex,
+        char quote,
+        bool backslashEscapes)
+    {
+        sanitized[startIndex] = ' ';
+        var index = startIndex + 1;
+        while (index < query.Length)
+        {
+            if (backslashEscapes && quote != '`' && query[index] == '\\')
+            {
+                sanitized[index] = ' ';
+                index++;
+                if (index < query.Length)
+                {
+                    sanitized[index] = ' ';
+                    index++;
+                }
+
+                continue;
+            }
+
+            if (query[index] == quote)
+            {
+                if (index + 1 < query.Length && query[index + 1] == quote)
+                {
+                    sanitized[index] = ' ';
+                    sanitized[index + 1] = ' ';
+                    index += 2;
+                    continue;
+                }
+
+                sanitized[index] = ' ';
+                return index + 1;
+            }
+
+            sanitized[index] = ' ';
+            index++;
+        }
+
+        throw new MySqlQueryException("query contains an unterminated quoted value.");
+    }
+
+    private static int SanitizeLineComment(string query, char[] sanitized, int startIndex)
+    {
+        var index = startIndex;
+        while (index < query.Length && query[index] != '\n')
+        {
+            sanitized[index] = ' ';
+            index++;
+        }
+
+        return index;
+    }
+
+    private static int SanitizeBlockComment(string query, char[] sanitized, int startIndex)
+    {
+        var index = startIndex;
+        while (index + 1 < query.Length)
+        {
+            if (query[index] == '*' && query[index + 1] == '/')
+            {
+                sanitized[index] = ' ';
+                sanitized[index + 1] = ' ';
+                return index + 2;
+            }
+
+            sanitized[index] = ' ';
+            index++;
+        }
+
+        throw new MySqlQueryException("query contains an unterminated block comment.");
+    }
+
+    private static async Task<ReadRowsResult> ReadRowsAsync(
+        MySqlDataReader reader,
+        int limit,
+        CancellationToken cancellationToken,
+        bool requireUniqueColumnNames = false)
+    {
+        var columns = new List<string>(reader.FieldCount);
+        for (var columnIndex = 0; columnIndex < reader.FieldCount; columnIndex++)
+        {
+            columns.Add(reader.GetName(columnIndex));
+        }
+
+        if (requireUniqueColumnNames)
+        {
+            var uniqueColumnNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var columnName in columns)
+            {
+                if (!uniqueColumnNames.Add(columnName))
+                {
+                    throw new MySqlQueryException(
+                        $"query returned duplicate column name '{columnName}'. Use distinct aliases for duplicate columns.");
+                }
+            }
+        }
+
+        var rows = new List<IReadOnlyDictionary<string, object?>>(limit);
+        var hasMore = false;
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            if (rows.Count == limit)
+            {
+                hasMore = true;
+                break;
+            }
+
+            var row = new Dictionary<string, object?>(reader.FieldCount, StringComparer.OrdinalIgnoreCase);
+            for (var columnIndex = 0; columnIndex < reader.FieldCount; columnIndex++)
+            {
+                row[columns[columnIndex]] = reader.IsDBNull(columnIndex) ? null : reader.GetValue(columnIndex);
+            }
+
+            rows.Add(row);
+        }
+
+        return new ReadRowsResult(columns, rows, hasMore);
+    }
+
     private static string QuoteIdentifier(string identifier) => $"`{identifier.Replace("`", "``", StringComparison.Ordinal)}`";
+
+    private readonly record struct ValidatedReadOnlyQuery(string Query, bool UseDerivedTableLimit);
+
+    private readonly record struct ReadRowsResult(
+        IReadOnlyList<string> Columns,
+        IReadOnlyList<IReadOnlyDictionary<string, object?>> Rows,
+        bool HasMore);
 }
 
+// MCP outputSchema marks nullable response properties as required, so keep them on the wire as null.
 [Description("Metadata for one column in a MySQL table, in table ordinal order.")]
 public sealed record MySqlColumnSchema(
     [property: Description("One-based position of the column in the table.")]
@@ -321,7 +682,8 @@ public sealed record MySqlColumnSchema(
     string IsNullable,
     [property: Description("MySQL index marker, such as PRI, UNI, MUL, or an empty string.")]
     string Key,
-    [property: Description("Column default value reported by MySQL, or null when COLUMN_DEFAULT is null.")]
+    [property: Description("Column default value reported by MySQL, or null when COLUMN_DEFAULT is null."),
+        JsonIgnore(Condition = JsonIgnoreCondition.Never)]
     object? DefaultValue,
     [property: Description("Additional MySQL column attributes, such as auto_increment or generated-column metadata.")]
     string Extra,
@@ -343,7 +705,8 @@ public sealed record MySqlTableSummary(
     string Name,
     [property: Description("MySQL table type, typically BASE TABLE or VIEW.")]
     string TableType,
-    [property: Description("Storage engine name; null when MySQL does not report an engine, such as for a view.")]
+    [property: Description("Storage engine name; null when MySQL does not report an engine, such as for a view."),
+        JsonIgnore(Condition = JsonIgnoreCondition.Never)]
     string? Engine,
     [property: Description("Table comment stored in MySQL; an empty string means no comment.")]
     string Comment);
@@ -352,9 +715,11 @@ public sealed record MySqlTableSummary(
 public sealed record MySqlTablesResponse(
     [property: Description("Exact database name queried.")]
     string Database,
-    [property: Description("Literal table-name prefix applied to this query, or null when no prefix filter was used.")]
+    [property: Description("Literal table-name prefix applied to this query, or null when no prefix filter was used."),
+        JsonIgnore(Condition = JsonIgnoreCondition.Never)]
     string? TableNamePrefix,
-    [property: Description("MySQL LIKE pattern applied to this query, or null when no pattern filter was used.")]
+    [property: Description("MySQL LIKE pattern applied to this query, or null when no pattern filter was used."),
+        JsonIgnore(Condition = JsonIgnoreCondition.Never)]
     string? TableNameLike,
     [property: Description("Tables and views in this page.")]
     IReadOnlyList<MySqlTableSummary> Tables,
@@ -384,6 +749,17 @@ public sealed record MySqlTableDataResponse(
     [property: Description("Offset to pass to the next request; meaningful when hasMore is true.")]
     long NextOffset,
     [property: Description("True when another page of rows is available.")]
+    bool HasMore);
+
+[Description("A limited snapshot of rows returned by one read-only MySQL query.")]
+public sealed record MySqlQueryResponse(
+    [property: Description("Column names in query result order.")]
+    IReadOnlyList<string> Columns,
+    [property: Description("Rows in this result; each object maps column names to their current database values.")]
+    IReadOnlyList<IReadOnlyDictionary<string, object?>> Rows,
+    [property: Description("Maximum number of rows requested for this result.")]
+    int Limit,
+    [property: Description("True when the query produced more rows than the requested limit.")]
     bool HasMore);
 
 public sealed class MySqlQueryException(string message, Exception? innerException = null)
