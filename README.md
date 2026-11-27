@@ -626,6 +626,7 @@ COMMIT;
 | 参数 | 必填 | 说明 |
 |---|---:|---|
 | `query` | 是 | 单条只读 SQL；允许末尾有一个分号 |
+| `database` | 否 | 当前查询使用的默认数据库；设置后表名可以不写库名前缀 |
 | `limit` | 否 | 最多返回行数，1 到 1000，默认 100 |
 | `timeoutSeconds` | 否 | 最长执行时间，1 到 30 秒，默认 30 |
 
@@ -633,13 +634,14 @@ COMMIT;
 
 ```json
 {
-  "query": "SELECT id, status, created_at FROM demo.orders WHERE status = 'pending' ORDER BY created_at LIMIT 20",
+  "database": "demo",
+  "query": "SELECT id, status, created_at FROM orders WHERE status = 'pending' ORDER BY created_at LIMIT 20",
   "limit": 100,
   "timeoutSeconds": 15
 }
 ```
 
-工具会在 MySQL 只读事务中执行查询，并使用外层 `LIMIT` 或读取上限控制返回行数。多语句、数据修改或 DDL 关键字、加锁子句、`SELECT ... INTO`、MySQL 可执行注释，以及 `LOAD_FILE`、`GET_LOCK`、`SLEEP` 等函数会被拒绝。结果列名必须唯一；重复选择同名列时应使用不同别名。该限制不是数据库权限的替代品；配置的 MySQL 账号仍需只授予必要的 `SELECT` 权限。查询结果超过 `limit` 时，`hasMore` 为 `true`。
+工具会在 MySQL 只读事务中执行查询，并使用外层 `LIMIT` 或读取上限控制返回行数。传入 `database` 后，工具会把该数据库设置为连接的默认库；SQL 中的表已经全部带库名前缀时可以省略此参数。多语句、数据修改或 DDL 关键字、加锁子句、`SELECT ... INTO`、MySQL 可执行注释，以及 `LOAD_FILE`、`GET_LOCK`、`SLEEP` 等函数会被拒绝。结果列名必须唯一；重复选择同名列时应使用不同别名。该限制不是数据库权限的替代品；配置的 MySQL 账号仍需只授予必要的 `SELECT` 权限。查询结果超过 `limit` 时，`hasMore` 为 `true`。
 
 ### `get_mysql_tables`
 

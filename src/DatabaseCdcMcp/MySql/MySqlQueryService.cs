@@ -227,15 +227,19 @@ public sealed class MySqlQueryService(MySqlCdcSettings settings)
     /// </summary>
     public async Task<MySqlQueryResponse> ExecuteQueryAsync(
         string query,
+        string? database = null,
         int limit = 100,
         int timeoutSeconds = 30,
         CancellationToken cancellationToken = default)
     {
         var validatedQuery = ValidateReadOnlyQueryBeforeConnection(query);
+        var normalizedDatabase = string.IsNullOrWhiteSpace(database)
+            ? null
+            : NormalizeIdentifier(database, "database");
         ValidatePagination(limit, 0);
         ValidateQueryTimeout(timeoutSeconds);
 
-        await using var connection = await OpenConnectionAsync(cancellationToken);
+        await using var connection = await OpenConnectionAsync(cancellationToken, normalizedDatabase);
         await using var transaction = await connection.BeginTransactionAsync(
             IsolationLevel.ReadCommitted,
             isReadOnly: true,
@@ -279,7 +283,9 @@ public sealed class MySqlQueryService(MySqlCdcSettings settings)
         return response;
     }
 
-    private async Task<MySqlConnection> OpenConnectionAsync(CancellationToken cancellationToken)
+    private async Task<MySqlConnection> OpenConnectionAsync(
+        CancellationToken cancellationToken,
+        string? database = null)
     {
         if (!settings.IsConfigured)
         {
@@ -287,7 +293,7 @@ public sealed class MySqlQueryService(MySqlCdcSettings settings)
                 "MySQL is not configured. Set MYSQL_CDC_HOST, MYSQL_CDC_USER and MYSQL_CDC_PASSWORD before querying the MCP server.");
         }
 
-        var connectionString = new MySqlConnectionStringBuilder
+        var connectionStringBuilder = new MySqlConnectionStringBuilder
         {
             Server = settings.Hostname,
             Port = checked((uint)settings.Port),
@@ -296,11 +302,15 @@ public sealed class MySqlQueryService(MySqlCdcSettings settings)
             SslMode = MySqlSslMode.None,
             ConnectionTimeout = 10,
             DefaultCommandTimeout = 30
-        }.ConnectionString;
+        };
+        if (database is not null)
+        {
+            connectionStringBuilder.Database = database;
+        }
 
         try
         {
-            var connection = new MySqlConnection(connectionString);
+            var connection = new MySqlConnection(connectionStringBuilder.ConnectionString);
             await connection.OpenAsync(cancellationToken);
             return connection;
         }

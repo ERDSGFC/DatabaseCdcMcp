@@ -100,6 +100,15 @@ public sealed class MySqlQueryServiceTests
     }
 
     [Fact]
+    public async Task InvalidQueryDatabaseIsRejectedBeforeOpeningMySql()
+    {
+        var exception = await Assert.ThrowsAsync<MySqlQueryException>(() =>
+            _service.ExecuteQueryAsync("SELECT 1", database: new string('x', 65)));
+
+        Assert.Contains("database must be a valid MySQL identifier", exception.Message);
+    }
+
+    [Fact]
     public async Task EmptyQueryIsRejectedBeforeOpeningMySql()
     {
         var exception = await Assert.ThrowsAsync<MySqlQueryException>(() =>
