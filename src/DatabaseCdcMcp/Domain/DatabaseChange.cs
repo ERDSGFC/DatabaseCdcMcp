@@ -1,7 +1,9 @@
 using System.ComponentModel;
+using System.Text.Json.Serialization;
 
 namespace DatabaseCdcMcp.Domain;
 
+// MCP outputSchema marks nullable response properties as required, so keep them on the wire as null.
 /// <summary>
 /// 表示一条标准化后的数据库行变化事件。
 /// </summary>
@@ -34,17 +36,22 @@ public sealed record DatabaseChange(
     string Table,
     [property: Description("Row operation: Insert, Update, or Delete.")]
     ChangeOperation Operation,
-    [property: Description("Column values before the change; null for an insert event.")]
+    [property: Description("Column values before the change; null for an insert event."),
+        JsonIgnore(Condition = JsonIgnoreCondition.Never)]
     IReadOnlyDictionary<string, object?>? Before,
-    [property: Description("Column values after the change; null for a delete event.")]
+    [property: Description("Column values after the change; null for a delete event."),
+        JsonIgnore(Condition = JsonIgnoreCondition.Never)]
     IReadOnlyDictionary<string, object?>? After,
     [property: Description("MySQL binlog event timestamp in UTC; current UTC time is used if the source timestamp is unavailable.")]
     DateTimeOffset Timestamp,
-    [property: Description("MySQL binlog file cThe requested watch session does not existontaining the event; null when unavailable.")]
+    [property: Description("MySQL binlog file cThe requested watch session does not existontaining the event; null when unavailable."),
+        JsonIgnore(Condition = JsonIgnoreCondition.Never)]
     string? BinlogFile,
     [property: Description("Position of the next event in the MySQL binlog file.")]
     long BinlogPosition,
-    [property: Description("GTID associated with the event; null when GTID is disabled or unavailable.")]
+    [property: Description("GTID associated with the event; null when GTID is disabled or unavailable."),
+        JsonIgnore(Condition = JsonIgnoreCondition.Never)]
     string? Gtid,
-    [property: Description("Original SQL statement associated with this row change by Rows_query_log_event; null when binlog_rows_query_log_events is disabled or unavailable.")]
+    [property: Description("Original SQL statement associated with this row change by Rows_query_log_event; null when binlog_rows_query_log_events is disabled or unavailable."),
+        JsonIgnore(Condition = JsonIgnoreCondition.Never)]
     string? Query);

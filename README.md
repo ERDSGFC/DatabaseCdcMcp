@@ -294,7 +294,7 @@ D:\desktop\DatabaseCdcMcp\artifacts\win-x64\DatabaseCdcMcp.exe
 
 两者必须是正整数。配置无效时 MCP Server 会拒绝启动；修改后需要重启 MCP Server。它们是服务级保护配置，不会出现在 `start_mysql_watch` 的工具参数中。
 
-保存配置后，完全退出并重新打开桌面 MCP 客户端，使它重新启动 MCP Server。连接成功后，客户端应该能发现以下十个工具：
+保存配置后，完全退出并重新打开桌面 MCP 客户端，使它重新启动 MCP Server。连接成功后，客户端应该能发现以下十一个工具：
 
 ```text
 start_mysql_watch
@@ -307,6 +307,7 @@ delete_mysql_watch
 get_mysql_tables
 get_mysql_table_schema
 get_mysql_table_data
+execute_mysql_query
 ```
 
 ### 配置 Codex 使用此 MCP
@@ -357,6 +358,7 @@ delete_mysql_watch
 get_mysql_tables
 get_mysql_table_schema
 get_mysql_table_data
+execute_mysql_query
 ```
 
 配置文件中会保存数据库密码明文，请使用权限受限的 CDC 专用账号，并限制配置文件的访问权限。
@@ -616,6 +618,30 @@ COMMIT;
 两者都只需要一个参数：`watchId`。
 
 ## 8. 查询表、表结构和数据
+
+### `execute_mysql_query`
+
+执行单条只读 SQL 查询，适合按条件读取行、连接表或执行聚合查询。工具支持 `SELECT`、`WITH ... SELECT`、`SHOW`、`DESCRIBE`、`DESC` 和 `EXPLAIN`。
+
+| 参数 | 必填 | 说明 |
+|---|---:|---|
+| `query` | 是 | 单条只读 SQL；允许末尾有一个分号 |
+| `database` | 否 | 当前查询使用的默认数据库；设置后表名可以不写库名前缀 |
+| `limit` | 否 | 最多返回行数，1 到 1000，默认 100 |
+| `timeoutSeconds` | 否 | 最长执行时间，1 到 30 秒，默认 30 |
+
+例如按条件读取订单：
+
+```json
+{
+  "database": "demo",
+  "query": "SELECT id, status, created_at FROM orders WHERE status = 'pending' ORDER BY created_at LIMIT 20",
+  "limit": 100,
+  "timeoutSeconds": 15
+}
+```
+
+工具会在 MySQL 只读事务中执行查询，并使用外层 `LIMIT` 或读取上限控制返回行数。传入 `database` 后，工具会把该数据库设置为连接的默认库；SQL 中的表已经全部带库名前缀时可以省略此参数。多语句、数据修改或 DDL 关键字、加锁子句、`SELECT ... INTO`、MySQL 可执行注释，以及 `LOAD_FILE`、`GET_LOCK`、`SLEEP` 等函数会被拒绝。结果列名必须唯一；重复选择同名列时应使用不同别名。该限制不是数据库权限的替代品；配置的 MySQL 账号仍需只授予必要的 `SELECT` 权限。查询结果超过 `limit` 时，`hasMore` 为 `true`。
 
 ### `get_mysql_tables`
 

@@ -1,14 +1,17 @@
 using System.ComponentModel;
+using System.Text.Json.Serialization;
 
 namespace DatabaseCdcMcp.Domain;
 
+// MCP outputSchema marks nullable response properties as required, so keep them on the wire as null.
 [Description("A committed MySQL transaction containing one or more captured row changes.")]
 public sealed record DatabaseTransaction(
     [property: Description("Monotonically increasing transaction sequence within the watch, starting at 1.")]
     long Sequence,
     [property: Description("Stable transaction identifier. GTID is used when available; otherwise a Binlog position identifier is used.")]
     string TransactionId,
-    [property: Description("Global transaction identifier, or null when GTID is unavailable.")]
+    [property: Description("Global transaction identifier, or null when GTID is unavailable."),
+        JsonIgnore(Condition = JsonIgnoreCondition.Never)]
     string? Gtid,
     [property: Description("UTC timestamp of the transaction commit event.")]
     DateTimeOffset CommittedAt,
