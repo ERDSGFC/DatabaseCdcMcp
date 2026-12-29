@@ -1,4 +1,5 @@
 using DatabaseCdcMcp.Configuration;
+using DatabaseCdcMcp.MongoDb;
 using DatabaseCdcMcp.MySql;
 using DatabaseCdcMcp.Watches;
 using Microsoft.Extensions.DependencyInjection;
@@ -19,6 +20,10 @@ builder.Services.AddSingleton<IMySqlChangeStreamFactory, MySqlCdcChangeStreamFac
 builder.Services.AddSingleton<MySqlQueryService>();
 builder.Services.AddSingleton<WatchSessionManager>();
 builder.Services.AddHostedService<MySqlChangeStreamBackgroundService>();
+builder.Services.AddSingleton(MongoDbCdcSettings.FromConfiguration(builder.Configuration));
+builder.Services.AddSingleton<IMongoDbChangeStreamFactory, MongoDbChangeStreamFactory>();
+builder.Services.AddSingleton<MongoWatchSessionManager>();
+builder.Services.AddHostedService<MongoDbChangeStreamBackgroundService>();
 
 builder.Services
     .AddMcpServer()
